@@ -1,0 +1,146 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>SkyWatcher</title>
+    <style>
+        body {
+            font-family: Arial, sans-serif;
+            background: #0f172a;
+            color: white;
+            text-align: center;
+            margin: 0;
+            padding: 30px;
+        }
+        h1 { margin-bottom: 5px; }
+        .cards {
+            display: flex;
+            justify-content: center;
+            gap: 20px;
+            flex-wrap: wrap;
+            margin: 25px 0;
+        }
+        .card {
+            background: #1e293b;
+            border-radius: 12px;
+            padding: 20px;
+            width: 200px;
+        }
+        .big { font-size: 40px; font-weight: bold; }
+        table {
+            margin: 0 auto;
+            border-collapse: collapse;
+            width: 90%;
+            max-width: 700px;
+        }
+        th, td { padding: 10px; border-bottom: 1px solid #334155; }
+        th { background: #1e293b; }
+        .small { color: #94a3b8; font-size: 14px; }
+    </style>
+</head>
+<body>
+
+    <h1>🌤️ SkyWatcher ✈️</h1>
+    <p class="small">Live weather and planes above me. Updates every 60 seconds.</p>
+
+    <div class="cards">
+        <div class="card">
+            <div>🌡️ Temperature</div>
+            <div class="big" id="temp">--</div>
+        </div>
+        <div class="card">
+            <div>💨 Wind</div>
+            <div class="big" id="wind">--</div>
+        </div>
+        <div class="card">
+            <div>💧 Humidity</div>
+            <div class="big" id="humidity">--</div>
+        </div>
+        <div class="card">
+            <div>✈️ Planes above me</div>
+            <div class="big" id="count">--</div>
+        </div>
+    </div>
+
+    <table>
+        <thead>
+            <tr>
+                <th>Flight</th>
+                <th>Country</th>
+                <th>Height (m)</th>
+                <th>Speed (km/h)</th>
+            </tr>
+        </thead>
+        <tbody id="flights">
+            <tr><td colspan="4">Loading...</td></tr>
+        </tbody>
+    </table>
+
+    <p class="small" id="updated"></p>
+
+    <script>
+        // Get weather from OUR API and show it
+        async function loadWeather() {
+            try {
+                const response = await fetch("/api/weather");
+                const data = await response.json();
+                if (!response.ok) {
+                    document.getElementById("temp").textContent = "Error";
+                    return;
+                }
+                document.getElementById("temp").textContent = data.temperature + "°C";
+                document.getElementById("wind").textContent = data.wind + " km/h";
+                document.getElementById("humidity").textContent = data.humidity + "%";
+            } catch (error) {
+                document.getElementById("temp").textContent = "Error";
+            }
+        }
+
+        // Get flights from OUR API and show them
+        async function loadFlights() {
+            const table = document.getElementById("flights");
+            try {
+                const response = await fetch("/api/flights");
+                const data = await response.json();
+
+                if (!response.ok) {
+                    table.innerHTML = "<tr><td colspan='4'>Flight data not available right now. Try again in a minute.</td></tr>";
+                    return;
+                }
+
+                document.getElementById("count").textContent = data.count;
+
+                if (data.count === 0) {
+                    table.innerHTML = "<tr><td colspan='4'>No planes above you right now 🌙</td></tr>";
+                    return;
+                }
+
+                let rows = "";
+                for (const plane of data.flights) {
+                    rows += "<tr>"
+                        + "<td>" + plane.callsign + "</td>"
+                        + "<td>" + plane.country + "</td>"
+                        + "<td>" + plane.altitude + "</td>"
+                        + "<td>" + plane.speed + "</td>"
+                        + "</tr>";
+                }
+                table.innerHTML = rows;
+            } catch (error) {
+                table.innerHTML = "<tr><td colspan='4'>Error loading flights</td></tr>";
+            }
+        }
+
+        // Load everything now, then again every 60 seconds
+        function refresh() {
+            loadWeather();
+            loadFlights();
+            document.getElementById("updated").textContent =
+                "Last updated: " + new Date().toLocaleTimeString();
+        }
+
+        refresh();
+        setInterval(refresh, 60000);
+    </script>
+
+</body>
+</html>
