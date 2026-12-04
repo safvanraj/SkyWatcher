@@ -66,7 +66,8 @@ app.MapGet("/api/places", async (string? q, SkyService sky) =>
     return Results.Ok(await sky.SuggestPlacesAsync(q.Trim()));
 });
 
-app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+// Health check for the hosting platform, plus how each outside service is doing
+app.MapGet("/health", (SkyService sky) => Results.Ok(new { status = "ok", sources = sky.Status }));
 
 // Warm up: as soon as the server starts, load the default place (Toronto),
 // so the first visitor gets an instant answer instead of waiting for the services.
@@ -113,12 +114,15 @@ record WeatherReport(
     string LocalTime,       // e.g. "2026-12-04T14:30" in the place's own time zone
     string TimeZone,        // e.g. "America/Toronto"
     DateTime FetchedAtUtc,
-    bool Stale);            // true = the service failed, this is older saved data
+    bool Stale,             // true = the services failed, this is older saved data
+    string Source);         // which service answered, e.g. "Open-Meteo"
 
 record Flight(
     string Callsign,
     string Icao24,          // the plane's unique radio address
-    string Country,         // country the plane is registered in
+    string Country,         // country the plane is registered in ("" if the source doesn't say)
+    string AircraftType,    // e.g. "A320", "B77L" ("" if unknown)
+    string Registration,    // e.g. "C-FJZS" ("" if unknown)
     double Lat,
     double Lon,
     double? AltitudeM,
@@ -134,7 +138,11 @@ record FlightReport(
     double RadiusKm,
     DateTime FetchedAtUtc,
     bool Stale,
-    string? Notice);        // explains why the data is old, if it is
+    string? Notice,         // explains why the data is old, if it is
+    string Source);         // which service answered, e.g. "adsb.lol"
+
+// How each outside service is doing (shown on /health, to see problems quickly)
+record SourceStatus(bool Ok, string? LastError, DateTime CheckedAtUtc);
 
 record PlaceSuggestion(string Label, string Name, string Region, string Country, string CountryCode, double Lat, double Lon);
 
@@ -145,11 +153,28 @@ record Cached<T>(T Value, DateTime SavedAtUtc);
 // =====================================================================
 //  SkyService: talks to the outside services, with caches and fallbacks
 // =====================================================================
-class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
+class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log, IConfiguration config)
 {
+    // Sources can be switched off with a setting, e.g. the environment variable
+    //   DisabledSources=Open-Meteo,adsb.lol
+    // Useful to test the backups, or to stop using a service that misbehaves.
+    readonly HashSet<string> disabled = (config["DisabledSources"] ?? "")
+        .Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+        .ToHashSet(StringComparer.OrdinalIgnoreCase);
+
+    void ThrowIfDisabled(string source)
+    {
+        if (disabled.Contains(source)) throw new HttpRequestException($"{source} is switched off (DisabledSources setting)");
+    }
+
+    // Every kind of data has two sources, so one service being down (or blocking the
+    // shared addresses of cloud hosts) doesn't break the app:
+    //   weather: Open-Meteo, then MET Norway
+    //   flights: adsb.lol,   then OpenSky Network
+    //
     // How long a saved answer is "fresh". Weather models update about every 15 minutes.
-    // Flights: OpenSky gives anonymous users only ~400 requests per DAY for the whole
-    // server, so all visitors looking at the same area share one call every 2 minutes.
+    // Flights: the free services have daily limits shared by the whole server,
+    // so all visitors looking at the same area share one call every 2 minutes.
     static readonly TimeSpan WeatherFresh = TimeSpan.FromMinutes(10);
     static readonly TimeSpan FlightsFresh = TimeSpan.FromMinutes(2);
     static readonly TimeSpan KeepOldDataFor = TimeSpan.FromHours(6);   // used only as a fallback
@@ -169,6 +194,16 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
     DateTime openSkyBlockedUntilUtc = DateTime.MinValue;
 
     HttpClient Http => httpFactory.CreateClient("api");
+
+    // ---------------- Service status (for /health) ----------------
+    readonly ConcurrentDictionary<string, SourceStatus> status = new();
+    public IReadOnlyDictionary<string, SourceStatus> Status => status;
+
+    void Mark(string source, Exception? error) =>
+        status[source] = new SourceStatus(error is null, error is null ? null : Short(error), DateTime.UtcNow);
+
+    // e.g. "HttpRequestException: Response status code does not indicate success: 429 (Too Many Requests)."
+    static string Short(Exception ex) => ex is TaskCanceledException ? "Timed out" : $"{ex.GetType().Name}: {ex.Message}";
 
     // Places being refreshed in the background right now (so we start only one refresh each)
     readonly ConcurrentDictionary<string, byte> refreshing = new();
@@ -215,23 +250,43 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
         {
             if (TryFresh(weatherCache, p.Key, WeatherFresh, out var fresh)) return fresh;   // someone just got it
 
+            // 1st choice: Open-Meteo
             try
             {
-                var report = await FetchWeatherAsync(p);
+                ThrowIfDisabled("Open-Meteo");
+                var report = await FetchOpenMeteoAsync(p);
+                Mark("Open-Meteo", null);
                 Save(weatherCache, p.Key, report);
                 return report;
             }
             catch (Exception ex) when (IsServiceProblem(ex))
             {
-                log.LogWarning("Weather service failed for {Place}: {Message}", p.Key, ex.Message);
-                // Fall back to older saved data if we have some
-                return TryOld(weatherCache, p.Key, out var old) ? old with { Stale = true } : null;
+                Mark("Open-Meteo", ex);
+                log.LogWarning("Open-Meteo failed for {Place}: {Message}", p.Key, ex.Message);
             }
+
+            // 2nd choice: MET Norway
+            try
+            {
+                ThrowIfDisabled("MET Norway");
+                var report = await FetchMetNorwayAsync(p);
+                Mark("MET Norway", null);
+                Save(weatherCache, p.Key, report);
+                return report;
+            }
+            catch (Exception ex) when (IsServiceProblem(ex))
+            {
+                Mark("MET Norway", ex);
+                log.LogWarning("MET Norway failed for {Place}: {Message}", p.Key, ex.Message);
+            }
+
+            // Both failed: older saved data if we have some
+            return TryOld(weatherCache, p.Key, out var old) ? old with { Stale = true } : null;
         }
         finally { weatherLine.Release(); }
     }
 
-    async Task<WeatherReport> FetchWeatherAsync(GeoPoint p)
+    async Task<WeatherReport> FetchOpenMeteoAsync(GeoPoint p)
     {
         // Always format numbers with a dot (.) - on some PCs C# would write "43,65"
         string url = string.Create(CultureInfo.InvariantCulture,
@@ -254,7 +309,72 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
             LocalTime:     c.GetProperty("time").GetString() ?? "",
             TimeZone:      root.TryGetProperty("timezone", out var tz) ? tz.GetString() ?? "" : "",
             FetchedAtUtc:  DateTime.UtcNow,
-            Stale:         false);
+            Stale:         false,
+            Source:        "Open-Meteo");
+    }
+
+    // Backup weather: MET Norway (the Norwegian Meteorological Institute), worldwide, free.
+    // Their terms ask for at most 4 decimals in the position and an identifying User-Agent.
+    async Task<WeatherReport> FetchMetNorwayAsync(GeoPoint p)
+    {
+        string url = string.Create(CultureInfo.InvariantCulture,
+            $"https://api.met.no/weatherapi/locationforecast/2.0/compact?lat={p.Lat:F4}&lon={p.Lon:F4}");
+
+        using var doc = JsonDocument.Parse(await Http.GetStringAsync(url));
+        var now = doc.RootElement.GetProperty("properties").GetProperty("timeseries")[0].GetProperty("data");
+        var d = now.GetProperty("instant").GetProperty("details");
+
+        double temp = d.GetProperty("air_temperature").GetDouble();
+        double humidity = d.GetProperty("relative_humidity").GetDouble();
+        double windMs = d.GetProperty("wind_speed").GetDouble();
+
+        // e.g. "partlycloudy_day", "rain", "lightsnowshowers_night"
+        string symbol = "";
+        foreach (var period in new[] { "next_1_hours", "next_6_hours" })
+            if (symbol == "" && now.TryGetProperty(period, out var next))
+                symbol = next.GetProperty("summary").GetProperty("symbol_code").GetString() ?? "";
+
+        // MET doesn't give the time zone, so estimate day/night from the longitude
+        double localHour = (DateTime.UtcNow.TimeOfDay.TotalHours + p.Lon / 15 + 24) % 24;
+        bool isDay = symbol.EndsWith("_day") || (!symbol.EndsWith("_night") && !symbol.EndsWith("_polartwilight") && localHour is >= 6 and < 18);
+
+        return new WeatherReport(
+            Temperature:   temp,
+            FeelsLike:     Math.Round(ApparentTemperature(temp, humidity, windMs), 1),
+            Humidity:      humidity,
+            WindSpeed:     Math.Round(windMs * 3.6, 1),                  // m/s -> km/h
+            WindDirection: d.GetProperty("wind_from_direction").GetDouble(),
+            WeatherCode:   MetSymbolToWmo(symbol),
+            IsDay:         isDay,
+            LocalTime:     "",                                           // unknown time zone: page shows "–"
+            TimeZone:      "",
+            FetchedAtUtc:  DateTime.UtcNow,
+            Stale:         false,
+            Source:        "MET Norway");
+    }
+
+    // "Feels like" (Australian apparent temperature formula; wind in m/s)
+    static double ApparentTemperature(double tempC, double humidity, double windMs)
+    {
+        double vapourPressure = humidity / 100 * 6.105 * Math.Exp(17.27 * tempC / (237.7 + tempC));
+        return tempC + 0.33 * vapourPressure - 0.70 * windMs - 4.00;
+    }
+
+    // MET Norway symbol -> the WMO weather code the page understands
+    static int MetSymbolToWmo(string symbol)
+    {
+        string s = symbol.Split('_')[0];
+        if (s.Contains("thunder")) return 95;
+        return s switch
+        {
+            "clearsky" => 0, "fair" => 1, "partlycloudy" => 2, "cloudy" => 3, "fog" => 45,
+            "lightrain" => 61, "rain" => 63, "heavyrain" => 65,
+            "lightrainshowers" => 80, "rainshowers" => 81, "heavyrainshowers" => 82,
+            "lightsleet" or "sleet" or "heavysleet" or "lightsleetshowers" or "sleetshowers" or "heavysleetshowers" => 66,
+            "lightsnow" => 71, "snow" => 73, "heavysnow" => 75,
+            "lightsnowshowers" or "snowshowers" => 85, "heavysnowshowers" => 86,
+            _ => 3,
+        };
     }
 
     // ---------------- Flights ----------------
@@ -263,8 +383,7 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
         if (TryFresh(flightCache, p.Key, FlightsFresh, out var fresh)) return (fresh, null);
 
         // Older planes available: show them right away, update in the background
-        // (unless OpenSky asked us to pause; then the old data comes with a notice)
-        if (DateTime.UtcNow >= openSkyBlockedUntilUtc && TryOld(flightCache, p.Key, out var old))
+        if (TryOld(flightCache, p.Key, out var old))
         {
             RefreshInBackground("flights", p, LoadFlightsAsync);
             return (old, null);
@@ -279,29 +398,91 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
         {
             if (TryFresh(flightCache, p.Key, FlightsFresh, out var fresh)) return (fresh, null);
 
-            // OpenSky told us to wait: don't ask again yet, use saved data instead
-            if (DateTime.UtcNow < openSkyBlockedUntilUtc)
-                return Fallback(p, $"The free flight service's daily limit was reached. Live flights return around {openSkyBlockedUntilUtc:HH:mm} UTC.");
-
+            // 1st choice: adsb.lol
             try
             {
-                var report = await FetchFlightsAsync(p);
+                ThrowIfDisabled("adsb.lol");
+                var report = await FetchAdsbLolAsync(p);
+                Mark("adsb.lol", null);
                 Save(flightCache, p.Key, report);
                 return (report, null);
             }
-            catch (RateLimitedException ex)
-            {
-                openSkyBlockedUntilUtc = DateTime.UtcNow + ex.RetryAfter;
-                log.LogWarning("OpenSky rate limit reached; pausing for {Wait}", ex.RetryAfter);
-                return Fallback(p, $"The free flight service's daily limit was reached. Live flights return around {openSkyBlockedUntilUtc:HH:mm} UTC.");
-            }
             catch (Exception ex) when (IsServiceProblem(ex))
             {
-                log.LogWarning("Flight service failed for {Place}: {Message}", p.Key, ex.Message);
-                return Fallback(p, "The flight service is busy right now. Showing the last planes we saw.");
+                Mark("adsb.lol", ex);
+                log.LogWarning("adsb.lol failed for {Place}: {Message}", p.Key, ex.Message);
             }
+
+            // 2nd choice: OpenSky (unless it told us to pause)
+            if (DateTime.UtcNow >= openSkyBlockedUntilUtc)
+            {
+                try
+                {
+                    ThrowIfDisabled("OpenSky");
+                    var report = await FetchOpenSkyAsync(p);
+                    Mark("OpenSky", null);
+                    Save(flightCache, p.Key, report);
+                    return (report, null);
+                }
+                catch (RateLimitedException ex)
+                {
+                    openSkyBlockedUntilUtc = DateTime.UtcNow + ex.RetryAfter;
+                    Mark("OpenSky", ex);
+                    log.LogWarning("OpenSky rate limit reached; pausing for {Wait}", ex.RetryAfter);
+                }
+                catch (Exception ex) when (IsServiceProblem(ex))
+                {
+                    Mark("OpenSky", ex);
+                    log.LogWarning("OpenSky failed for {Place}: {Message}", p.Key, ex.Message);
+                }
+            }
+
+            // Both failed: older saved data if we have some
+            return Fallback(p, "The flight services are busy right now. Showing the last planes we saw.");
         }
         finally { flightLine.Release(); }
+    }
+
+    // Main flight source: adsb.lol, a free, open community network of receivers (ODbL data).
+    // Ask for every aircraft within 27 nautical miles (~50 km) of the place.
+    async Task<FlightReport> FetchAdsbLolAsync(GeoPoint p)
+    {
+        string url = string.Create(CultureInfo.InvariantCulture, $"https://api.adsb.lol/v2/point/{p.Lat:F4}/{p.Lon:F4}/27");
+        using var doc = JsonDocument.Parse(await Http.GetStringAsync(url));
+
+        var flights = new List<Flight>();
+        if (doc.RootElement.TryGetProperty("ac", out var aircraft) && aircraft.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var a in aircraft.EnumerateArray())
+            {
+                double? lat = Prop(a, "lat"), lon = Prop(a, "lon");
+                if (lat is null || lon is null) continue;   // no position = can't show it
+
+                // Altitude is in feet, or the word "ground"
+                bool onGround = a.TryGetProperty("alt_baro", out var altBaro) && altBaro.ValueKind == JsonValueKind.String;
+                double? altFt = onGround ? null : Prop(a, "alt_baro") ?? Prop(a, "alt_geom");
+                double? rateFtMin = Prop(a, "baro_rate") ?? Prop(a, "geom_rate");
+                string callsign = Text(a, "flight");
+
+                flights.Add(new Flight(
+                    Callsign:     callsign == "" ? (Text(a, "r") is { Length: > 0 } reg ? reg : "Unknown") : callsign,
+                    Icao24:       Text(a, "hex").TrimStart('~'),
+                    Country:      "",
+                    AircraftType: Text(a, "t"),
+                    Registration: Text(a, "r"),
+                    Lat:          lat.Value,
+                    Lon:          lon.Value,
+                    AltitudeM:    Round(altFt * 0.3048),                  // ft -> m
+                    SpeedKmh:     Round(Prop(a, "gs") * 1.852),          // knots -> km/h
+                    Heading:      Round(Prop(a, "track") ?? Prop(a, "true_heading")),
+                    VerticalRate: rateFtMin is double r ? Math.Round(r * 0.00508, 1) : null,   // ft/min -> m/s
+                    OnGround:     onGround,
+                    DistanceKm:   Math.Round(DistanceKm(p.Lat, p.Lon, lat.Value, lon.Value), 1)));
+            }
+        }
+
+        flights.Sort((a, b) => a.DistanceKm.CompareTo(b.DistanceKm));   // closest first
+        return new FlightReport(flights.Count, flights, RadiusKm: 50, DateTime.UtcNow, Stale: false, Notice: null, Source: "adsb.lol");
     }
 
     (FlightReport?, string?) Fallback(GeoPoint p, string notice) =>
@@ -309,7 +490,8 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
             ? (old with { Stale = true, Notice = notice }, null)
             : (null, notice);
 
-    async Task<FlightReport> FetchFlightsAsync(GeoPoint p)
+    // Backup flight source: OpenSky Network (anonymous, ~400 requests per day)
+    async Task<FlightReport> FetchOpenSkyAsync(GeoPoint p)
     {
         // A box about 100 km x 100 km around the place. Longitude lines get closer
         // together away from the equator, so the box is made wider there.
@@ -349,6 +531,8 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
                     Callsign:     callsign == "" ? "Unknown" : callsign,
                     Icao24:       Str(s, 0),
                     Country:      Str(s, 2),
+                    AircraftType: "",
+                    Registration: "",
                     Lat:          lat.Value,
                     Lon:          lon.Value,
                     AltitudeM:    Round(Num(s, 7) ?? Num(s, 13)),          // barometric, else GPS altitude
@@ -361,7 +545,7 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
         }
 
         flights.Sort((a, b) => a.DistanceKm.CompareTo(b.DistanceKm));   // closest first
-        return new FlightReport(flights.Count, flights, RadiusKm: 50, DateTime.UtcNow, Stale: false, Notice: null);
+        return new FlightReport(flights.Count, flights, RadiusKm: 50, DateTime.UtcNow, Stale: false, Notice: null, Source: "OpenSky Network");
     }
 
     // ---------------- City suggestions ----------------
@@ -427,6 +611,9 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
         e.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.String ? v.GetString()!.Trim() : "";
 
     static double? Round(double? v) => v is null ? null : Math.Round(v.Value);
+
+    static double? Prop(JsonElement e, string field) =>
+        e.TryGetProperty(field, out var v) && v.ValueKind == JsonValueKind.Number ? v.GetDouble() : null;
 
     // Distance between two points on Earth (haversine formula), in km
     static double DistanceKm(double lat1, double lon1, double lat2, double lon2)

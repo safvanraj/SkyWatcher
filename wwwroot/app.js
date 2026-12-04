@@ -205,6 +205,12 @@ function showFlightsError(message) {
   drawMap([]);
 }
 
+// "B77L · HL8005", or the country when the source gives that instead
+function aircraftText(f) {
+  const parts = [f.aircraftType, f.registration].filter(Boolean);
+  return parts.length ? parts.join(" · ") : (f.country || "–");
+}
+
 function drawTable(flights, grounded = 0) {
   if (flights.length === 0) {
     const text = grounded > 0
@@ -225,7 +231,7 @@ function drawTable(flights, grounded = 0) {
 
     const row = el("tr", {},
       el("td", {}, el("span", { className: "callsign", textContent: f.callsign }), el("span", { className: "icao", textContent: f.icao24 })),
-      el("td", { textContent: f.country || "–" }),
+      el("td", { textContent: aircraftText(f) }),
       el("td", { className: "num", textContent: f.onGround ? "–" : fmt.alt(f.altitudeM) }),
       el("td", { className: "num", textContent: fmt.speed(f.speedKmh) }),
       el("td", {}, f.heading != null ? heading : "", f.heading != null ? ` ${compass(f.heading)} · ` : "", climb),
@@ -287,7 +293,7 @@ function drawMap(flights) {
 
     const popup = el("div", {},
       el("strong", { textContent: f.callsign }), ` (${f.icao24})`, el("br"),
-      `From ${f.country || "unknown"}`, el("br"),
+      aircraftText(f), el("br"),
       f.onGround ? "On the ground" : `${fmt.alt(f.altitudeM)} · ${fmt.speed(f.speedKmh)}`, el("br"),
       `${fmt.dist(f.distanceKm)} away`);
 
@@ -320,9 +326,11 @@ function updateStatus() {
   if (!lastRefresh) return;
   const left = Math.max(0, REFRESH_SECONDS - Math.round((Date.now() - lastRefresh) / 1000));
   const when = lastFlights?.fetchedAtUtc ? new Date(lastFlights.fetchedAtUtc).toLocaleTimeString() : "–";
+  const sources = [lastWeather?.source && `weather: ${lastWeather.source}`, lastFlights?.source && `planes: ${lastFlights.source}`]
+    .filter(Boolean).join(", ");
   $("status").textContent = document.hidden
     ? "Paused while this tab is hidden."
-    : `Planes as of ${when} · next update in ${left} s`;
+    : `Planes as of ${when} · next update in ${left} s` + (sources ? ` · ${sources}` : "");
 }
 
 function showBanner() {
