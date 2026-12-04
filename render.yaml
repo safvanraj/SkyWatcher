@@ -1,0 +1,10 @@
+# Render Blueprint: lets Render create this web service in one click.
+# https://render.com/docs/blueprint-spec
+services:
+  - type: web
+    name: skywatcher
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /
+    autoDeploy: true      # redeploy on every push to GitHub

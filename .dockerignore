@@ -1,0 +1,9 @@
+bin/
+obj/
+.git/
+.vs/
+.vscode/
+*.md
+Dockerfile
+.dockerignore
+render.yaml
