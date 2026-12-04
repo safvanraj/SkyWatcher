@@ -142,5 +142,13 @@
         setInterval(refresh, 60000);
     </script>
 
+    <!-- GoatCounter: free, cookie-free visitor stats -> https://safvanraj.goatcounter.com
+         The app's address is added to each page path, so all apps share one dashboard
+         but stay separate. Visits from localhost are not counted. -->
+    <script>
+        window.goatcounter = { path: (p) => location.host + p };
+    </script>
+    <script data-goatcounter="https://safvanraj.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
+
 </body>
 </html>
