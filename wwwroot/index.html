@@ -1,154 +1,112 @@
 <!DOCTYPE html>
 <html lang="en">
 <head>
-    <meta charset="UTF-8">
-    <title>SkyWatcher</title>
-    <style>
-        body {
-            font-family: Arial, sans-serif;
-            background: #0f172a;
-            color: white;
-            text-align: center;
-            margin: 0;
-            padding: 30px;
-        }
-        h1 { margin-bottom: 5px; }
-        .cards {
-            display: flex;
-            justify-content: center;
-            gap: 20px;
-            flex-wrap: wrap;
-            margin: 25px 0;
-        }
-        .card {
-            background: #1e293b;
-            border-radius: 12px;
-            padding: 20px;
-            width: 200px;
-        }
-        .big { font-size: 40px; font-weight: bold; }
-        table {
-            margin: 0 auto;
-            border-collapse: collapse;
-            width: 90%;
-            max-width: 700px;
-        }
-        th, td { padding: 10px; border-bottom: 1px solid #334155; }
-        th { background: #1e293b; }
-        .small { color: #94a3b8; font-size: 14px; }
-    </style>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SkyWatcher – live weather and planes above any place</title>
+  <meta name="description" content="See the current weather and the planes flying above any city in the world, live on a map.">
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>✈️</text></svg>">
+
+  <!-- Leaflet = free library to show maps -->
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+  <link rel="stylesheet" href="style.css">
 </head>
 <body>
 
+  <header>
     <h1>🌤️ SkyWatcher ✈️</h1>
-    <p class="small">Live weather and planes above me. Updates every 60 seconds.</p>
+    <p>Live weather and the planes flying above any place in the world.</p>
+  </header>
 
-    <div class="cards">
-        <div class="card">
-            <div>🌡️ Temperature</div>
-            <div class="big" id="temp">--</div>
+  <main>
+    <!-- ============ LOCATION BAR ============ -->
+    <section class="card location-bar" aria-label="Choose a place">
+      <div class="autocomplete">
+        <label for="place-input" class="visually-hidden">Search for a city</label>
+        <input id="place-input" type="text" placeholder="Search any city… e.g. London, Tokyo, Dubai"
+               autocomplete="off" role="combobox" aria-autocomplete="list"
+               aria-expanded="false" aria-controls="place-list">
+        <ul id="place-list" class="suggestions" role="listbox" hidden></ul>
+      </div>
+      <button type="button" id="locate-btn" class="btn">📍 Use my location</button>
+      <button type="button" id="units-btn" class="btn" title="Switch units">°C · km/h</button>
+    </section>
+
+    <div id="banner" class="banner" role="status" hidden></div>
+
+    <h2 id="place-name" class="place-name">Toronto, Ontario, Canada</h2>
+    <p id="status" class="status" aria-live="polite">Loading…</p>
+
+    <!-- ============ WEATHER + SUMMARY ============ -->
+    <div class="grid">
+      <section class="card weather" aria-labelledby="weather-title">
+        <h3 id="weather-title" class="card-title">Weather now</h3>
+        <div id="weather-body" class="weather-body">
+          <div class="skeleton" style="height: 96px"></div>
         </div>
-        <div class="card">
-            <div>💨 Wind</div>
-            <div class="big" id="wind">--</div>
+      </section>
+
+      <section class="card summary" aria-labelledby="summary-title">
+        <h3 id="summary-title" class="card-title">Sky within ~50 km</h3>
+        <div class="stats">
+          <div class="stat"><span class="value" id="plane-count">–</span><span class="label">planes in the air</span></div>
+          <div class="stat"><span class="value" id="closest">–</span><span class="label">closest plane</span></div>
+          <div class="stat"><span class="value" id="highest">–</span><span class="label">highest plane</span></div>
         </div>
-        <div class="card">
-            <div>💧 Humidity</div>
-            <div class="big" id="humidity">--</div>
-        </div>
-        <div class="card">
-            <div>✈️ Planes above me</div>
-            <div class="big" id="count">--</div>
-        </div>
+      </section>
     </div>
 
-    <table>
-        <thead>
+    <!-- ============ MAP ============ -->
+    <section class="card map-card" aria-label="Map of planes">
+      <div id="map"></div>
+    </section>
+
+    <!-- ============ FLIGHT TABLE ============ -->
+    <section class="card" aria-labelledby="flights-title">
+      <div class="table-head">
+        <h3 id="flights-title" class="card-title">Planes nearby <span class="hint">(click a row to find it on the map)</span></h3>
+        <label id="ground-toggle" class="ground-toggle" hidden>
+          <input type="checkbox" id="ground-check">
+          <span>Show planes on the ground (<span id="ground-count">0</span>)</span>
+        </label>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
             <tr>
-                <th>Flight</th>
-                <th>Country</th>
-                <th>Height (m)</th>
-                <th>Speed (km/h)</th>
+              <th>Flight</th>
+              <th>From</th>
+              <th class="num">Altitude</th>
+              <th class="num">Speed</th>
+              <th>Direction</th>
+              <th class="num">Distance</th>
             </tr>
-        </thead>
-        <tbody id="flights">
-            <tr><td colspan="4">Loading...</td></tr>
-        </tbody>
-    </table>
+          </thead>
+          <tbody id="flight-rows">
+            <tr><td colspan="6" class="muted">Loading planes…</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+  </main>
 
-    <p class="small" id="updated"></p>
+  <footer>
+    Weather by <a href="https://open-meteo.com/" target="_blank" rel="noopener">Open-Meteo</a> ·
+    Flights by <a href="https://opensky-network.org/" target="_blank" rel="noopener">The OpenSky Network</a> ·
+    Map © <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors
+    <br>
+    <a href="https://github.com/safvanraj/SkyWatcher" target="_blank" rel="noopener">Source code on GitHub</a>
+  </footer>
 
-    <script>
-        // Get weather from OUR API and show it
-        async function loadWeather() {
-            try {
-                const response = await fetch("/api/weather");
-                const data = await response.json();
-                if (!response.ok) {
-                    document.getElementById("temp").textContent = "Error";
-                    return;
-                }
-                document.getElementById("temp").textContent = data.temperature + "°C";
-                document.getElementById("wind").textContent = data.wind + " km/h";
-                document.getElementById("humidity").textContent = data.humidity + "%";
-            } catch (error) {
-                document.getElementById("temp").textContent = "Error";
-            }
-        }
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
 
-        // Get flights from OUR API and show them
-        async function loadFlights() {
-            const table = document.getElementById("flights");
-            try {
-                const response = await fetch("/api/flights");
-                const data = await response.json();
-
-                if (!response.ok) {
-                    table.innerHTML = "<tr><td colspan='4'>Flight data not available right now. Try again in a minute.</td></tr>";
-                    return;
-                }
-
-                document.getElementById("count").textContent = data.count;
-
-                if (data.count === 0) {
-                    table.innerHTML = "<tr><td colspan='4'>No planes above you right now 🌙</td></tr>";
-                    return;
-                }
-
-                let rows = "";
-                for (const plane of data.flights) {
-                    rows += "<tr>"
-                        + "<td>" + plane.callsign + "</td>"
-                        + "<td>" + plane.country + "</td>"
-                        + "<td>" + plane.altitude + "</td>"
-                        + "<td>" + plane.speed + "</td>"
-                        + "</tr>";
-                }
-                table.innerHTML = rows;
-            } catch (error) {
-                table.innerHTML = "<tr><td colspan='4'>Error loading flights</td></tr>";
-            }
-        }
-
-        // Load everything now, then again every 60 seconds
-        function refresh() {
-            loadWeather();
-            loadFlights();
-            document.getElementById("updated").textContent =
-                "Last updated: " + new Date().toLocaleTimeString();
-        }
-
-        refresh();
-        setInterval(refresh, 60000);
-    </script>
-
-    <!-- GoatCounter: free, cookie-free visitor stats -> https://safvanraj.goatcounter.com
-         The app's address is added to each page path, so all apps share one dashboard
-         but stay separate. Visits from localhost are not counted. -->
-    <script>
-        window.goatcounter = { path: (p) => location.host + p };
-    </script>
-    <script data-goatcounter="https://safvanraj.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
-
+  <!-- GoatCounter: free, cookie-free visitor stats -> https://safvanraj.goatcounter.com
+       The app's address is added to each page path, so all apps share one dashboard
+       but stay separate. Visits from localhost are not counted. -->
+  <script>
+    window.goatcounter = { path: (p) => location.host + p };
+  </script>
+  <script data-goatcounter="https://safvanraj.goatcounter.com/count" async src="https://gc.zgo.at/count.js"></script>
 </body>
 </html>

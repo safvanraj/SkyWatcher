@@ -6,5 +6,5 @@ services:
     runtime: docker
     plan: free
     dockerfilePath: ./Dockerfile
-    healthCheckPath: /
+    healthCheckPath: /health
     autoDeploy: true      # redeploy on every push to GitHub
