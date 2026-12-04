@@ -19,7 +19,9 @@ var builder = WebApplication.CreateBuilder(args);
 // One HttpClient setup for all outside services
 builder.Services.AddHttpClient("api", client =>
 {
-    client.Timeout = TimeSpan.FromSeconds(15);
+    // Don't let a slow outside service keep the visitor waiting: give up after 8 s
+    // and show the last good data instead
+    client.Timeout = TimeSpan.FromSeconds(8);
     client.DefaultRequestHeaders.UserAgent.ParseAdd("SkyWatcher/2.0 (+https://github.com/safvanraj/SkyWatcher)");
 });
 
@@ -65,6 +67,11 @@ app.MapGet("/api/places", async (string? q, SkyService sky) =>
 });
 
 app.MapGet("/health", () => Results.Ok(new { status = "ok" }));
+
+// Warm up: as soon as the server starts, load the default place (Toronto),
+// so the first visitor gets an instant answer instead of waiting for the services.
+app.Lifetime.ApplicationStarted.Register(() =>
+    _ = Task.Run(() => app.Services.GetRequiredService<SkyService>().WarmUpAsync(new GeoPoint(43.65, -79.38))));
 
 app.Run();
 
@@ -163,15 +170,50 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
 
     HttpClient Http => httpFactory.CreateClient("api");
 
+    // Places being refreshed in the background right now (so we start only one refresh each)
+    readonly ConcurrentDictionary<string, byte> refreshing = new();
+
+    // "Answer now, update in the background": if we have older data, the visitor gets it
+    // instantly and a background task fetches the new data for the next refresh.
+    void RefreshInBackground(string kind, GeoPoint p, Func<GeoPoint, Task> refresh)
+    {
+        string key = kind + ":" + p.Key;
+        if (!refreshing.TryAdd(key, 0)) return;   // already refreshing
+        _ = Task.Run(async () =>
+        {
+            try { await refresh(p); }
+            catch (Exception ex) { log.LogWarning("Background refresh of {Key} failed: {Message}", key, ex.Message); }
+            finally { refreshing.TryRemove(key, out _); }
+        });
+    }
+
+    public async Task WarmUpAsync(GeoPoint p)
+    {
+        await LoadWeatherAsync(p);
+        await LoadFlightsAsync(p);
+        log.LogInformation("Warm-up done for {Place}", p.Key);
+    }
+
     // ---------------- Weather ----------------
     public async Task<WeatherReport?> GetWeatherAsync(GeoPoint p)
     {
         if (TryFresh(weatherCache, p.Key, WeatherFresh, out var fresh)) return fresh;
 
+        // Older data available: show it right away, update in the background
+        if (TryOld(weatherCache, p.Key, out var old))
+        {
+            RefreshInBackground("weather", p, LoadWeatherAsync);
+            return old;
+        }
+        return await LoadWeatherAsync(p);
+    }
+
+    async Task<WeatherReport?> LoadWeatherAsync(GeoPoint p)
+    {
         await weatherLine.WaitAsync();
         try
         {
-            if (TryFresh(weatherCache, p.Key, WeatherFresh, out fresh)) return fresh;   // someone just got it
+            if (TryFresh(weatherCache, p.Key, WeatherFresh, out var fresh)) return fresh;   // someone just got it
 
             try
             {
@@ -220,10 +262,22 @@ class SkyService(IHttpClientFactory httpFactory, ILogger<SkyService> log)
     {
         if (TryFresh(flightCache, p.Key, FlightsFresh, out var fresh)) return (fresh, null);
 
+        // Older planes available: show them right away, update in the background
+        // (unless OpenSky asked us to pause; then the old data comes with a notice)
+        if (DateTime.UtcNow >= openSkyBlockedUntilUtc && TryOld(flightCache, p.Key, out var old))
+        {
+            RefreshInBackground("flights", p, LoadFlightsAsync);
+            return (old, null);
+        }
+        return await LoadFlightsAsync(p);
+    }
+
+    async Task<(FlightReport? Report, string? Problem)> LoadFlightsAsync(GeoPoint p)
+    {
         await flightLine.WaitAsync();
         try
         {
-            if (TryFresh(flightCache, p.Key, FlightsFresh, out fresh)) return (fresh, null);
+            if (TryFresh(flightCache, p.Key, FlightsFresh, out var fresh)) return (fresh, null);
 
             // OpenSky told us to wait: don't ask again yet, use saved data instead
             if (DateTime.UtcNow < openSkyBlockedUntilUtc)

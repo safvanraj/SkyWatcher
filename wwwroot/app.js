@@ -87,6 +87,15 @@ function setPlace(newPlace) {
   history.replaceState(null, "", "?" + q.toString());
 
   selectedIcao = null;
+
+  // New place: clear the old place's numbers and show "loading" placeholders
+  lastWeather = null;
+  lastFlights = null;
+  $("weather-body").replaceChildren(el("div", { className: "skeleton", style: "height: 96px" }));
+  for (const id of ["plane-count", "closest", "highest"]) $(id).textContent = "…";
+  $("flight-rows").replaceChildren(el("tr", {}, el("td", { colSpan: 6, className: "muted", textContent: "Looking for planes…" })));
+  $("status").textContent = "Loading…";
+
   refresh();
 }
 
@@ -94,7 +103,13 @@ function setPlace(newPlace) {
 //  Loading data
 // ============================================================
 async function getJson(url) {
-  const response = await fetch(url);
+  let response;
+  try {
+    // Never wait forever: give up after 20 seconds
+    response = await fetch(url, { signal: AbortSignal.timeout(20000) });
+  } catch {
+    throw new Error(navigator.onLine ? "The server is taking too long to answer. Please try again." : "You are offline.");
+  }
   let data = null;
   try { data = await response.json(); } catch { /* not JSON */ }
   if (!response.ok) throw new Error((data && data.error) || "Something went wrong. Please try again.");
@@ -107,19 +122,24 @@ async function refresh() {
   $("place-name").textContent = place.name;
   document.title = `SkyWatcher – ${place.name.split(",")[0]}`;
 
+  // Show the map at the new place right away (planes are added when they arrive)
+  if (!lastFlights) drawMap([]);
+
+  // Weather and planes load side by side; each one is shown as soon as it arrives,
+  // so a slow flight service never holds up the weather.
+  // "id !== loadId" means the user picked another place meanwhile: ignore old answers.
   const query = `lat=${place.lat}&lon=${place.lon}`;
-  const [weather, flights] = await Promise.allSettled([
-    getJson("/api/weather?" + query),
-    getJson("/api/flights?" + query),
-  ]);
-  if (id !== loadId) return;   // the user picked another place meanwhile: ignore these answers
 
-  if (weather.status === "fulfilled") { lastWeather = weather.value; showWeather(); }
-  else showWeatherError(weather.reason.message);
+  const weatherDone = getJson("/api/weather?" + query)
+    .then(w => { if (id === loadId) { lastWeather = w; showWeather(); } })
+    .catch(e => { if (id === loadId) showWeatherError(e.message); });
 
-  if (flights.status === "fulfilled") { lastFlights = flights.value; showFlights(); }
-  else showFlightsError(flights.reason.message);
+  const flightsDone = getJson("/api/flights?" + query)
+    .then(f => { if (id === loadId) { lastFlights = f; showFlights(); } })
+    .catch(e => { if (id === loadId) showFlightsError(e.message); });
 
+  await Promise.all([weatherDone, flightsDone]);
+  if (id !== loadId) return;
   showBanner();
   updateStatus();
 }
